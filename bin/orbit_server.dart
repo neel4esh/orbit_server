@@ -255,6 +255,11 @@ Handler studentSocket() {
           if (m['type'] != 'me') return;
           final info = studentInfo[ws];
           if (info == null) return;
+          if (m['paused'] == true) {
+            info.latitude = null;
+            info.longitude = null;
+            return;
+          }
           info.token = m['token'] as String? ?? info.token;
           info.latitude = (m['latitude'] as num).toDouble();
           info.longitude = (m['longitude'] as num).toDouble();
