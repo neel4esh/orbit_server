@@ -1,10 +1,8 @@
 name: orbit_server
-description: Orbit shuttle tracking backend (REST + WebSocket + alerts).
-publish_to: none
- 
+
 environment:
   sdk: '>=3.0.0 <4.0.0'
- 
+
 dependencies:
   googleapis_auth: ^1.6.0
   http: ^1.2.0
