@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
+import 'package:googleapis_auth/auth_io.dart' as gauth;
 import 'package:http/http.dart' as http;
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
@@ -63,8 +65,17 @@ class ShuttleState {
   ShuttleState(this.shuttleId);
 }
 
+// What the server knows about each connected student (for nearby alerts).
+class StudentInfo {
+  String? token; // Firebase push token from the student app
+  double? latitude;
+  double? longitude;
+  final Map<String, DateTime> lastAlert = {}; // shuttleId -> last alert time
+}
+
 final shuttles = <String, ShuttleState>{};
 final students = <WebSocketChannel>{};
+final studentInfo = <WebSocketChannel, StudentInfo>{};
 
 void sendTo(WebSocketChannel ws, Map<String, dynamic> msg) {
   try {
@@ -111,14 +122,112 @@ Future<List<List<double>>> roadRoute(Place from, Place to) async {
 }
 
 // ---------------------------------------------------------------------------
+// Push notifications (Firebase Cloud Messaging, HTTP v1).
+// The service account is read from the Render secret file
+// /etc/secrets/service-account.json, or from the FCM_SERVICE_ACCOUNT variable.
+// ---------------------------------------------------------------------------
+gauth.AutoRefreshingAuthClient? _fcmClient;
+String? _fcmProjectId;
+
+Future<gauth.AutoRefreshingAuthClient?> _getFcmClient() async {
+  if (_fcmClient != null) return _fcmClient;
+  try {
+    final file = File('/etc/secrets/service-account.json');
+    final raw = await file.exists()
+        ? await file.readAsString()
+        : Platform.environment['FCM_SERVICE_ACCOUNT'];
+    if (raw == null || raw.isEmpty) {
+      print('FCM: no service account found, alerts are off');
+      return null;
+    }
+    final json = jsonDecode(raw) as Map<String, dynamic>;
+    _fcmProjectId = json['project_id'] as String;
+    final creds = gauth.ServiceAccountCredentials.fromJson(json);
+    _fcmClient = await gauth.clientViaServiceAccount(
+      creds,
+      ['https://www.googleapis.com/auth/firebase.messaging'],
+    );
+  } catch (e) {
+    print('FCM setup failed: $e');
+  }
+  return _fcmClient;
+}
+
+Future<void> sendPush(String token, String title, String body) async {
+  final client = await _getFcmClient();
+  if (client == null || _fcmProjectId == null) return;
+  try {
+    final res = await client.post(
+      Uri.parse(
+          'https://fcm.googleapis.com/v1/projects/$_fcmProjectId/messages:send'),
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({
+        'message': {
+          'token': token,
+          'notification': {'title': title, 'body': body},
+        },
+      }),
+    );
+    if (res.statusCode != 200) {
+      print('FCM ${res.statusCode}: ${res.body}');
+    }
+  } catch (e) {
+    print('FCM send error: $e');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Nearby alerts: a student within 300 m of a shuttle gets one alert per
+// shuttle every 10 minutes.
+// ---------------------------------------------------------------------------
+const alertRadiusMetres = 300.0;
+const alertCooldown = Duration(minutes: 10);
+
+double metresBetween(double lat1, double lng1, double lat2, double lng2) {
+  const r = 6371000.0;
+  final dLat = (lat2 - lat1) * pi / 180;
+  final dLng = (lng2 - lng1) * pi / 180;
+  final a = sin(dLat / 2) * sin(dLat / 2) +
+      cos(lat1 * pi / 180) * cos(lat2 * pi / 180) * sin(dLng / 2) * sin(dLng / 2);
+  return 2 * r * atan2(sqrt(a), sqrt(1 - a));
+}
+
+void checkNearby(StudentInfo info) {
+  final token = info.token;
+  final lat = info.latitude;
+  final lng = info.longitude;
+  if (token == null || lat == null || lng == null) return;
+
+  for (final s in shuttles.values) {
+    if (s.latitude == null || s.longitude == null) continue;
+    final d = metresBetween(lat, lng, s.latitude!, s.longitude!);
+    if (d > alertRadiusMetres) continue;
+
+    final now = DateTime.now();
+    final last = info.lastAlert[s.shuttleId];
+    if (last != null && now.difference(last) < alertCooldown) continue;
+
+    info.lastAlert[s.shuttleId] = now;
+    sendPush(
+      token,
+      'Shuttle nearby',
+      '${s.shuttleId} is about ${d.round()} m away',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
 /// Students connect here. They get a snapshot of every active shuttle,
-/// then live updates.
+/// then live updates. Students may also send their own position:
+/// {"type": "me", "token": "<push token>", "latitude": .., "longitude": ..}
 Handler studentSocket() {
   return webSocketHandler((WebSocketChannel ws, String? _) {
     students.add(ws);
+    studentInfo[ws] = StudentInfo();
+
     for (final s in shuttles.values) {
       if (s.geometry.isEmpty) continue;
       sendTo(ws, {
@@ -138,10 +247,30 @@ Handler studentSocket() {
         });
       }
     }
+
     ws.stream.listen(
-      (_) {},
-      onDone: () => students.remove(ws),
-      onError: (_) => students.remove(ws),
+      (data) {
+        try {
+          final m = jsonDecode(data.toString()) as Map<String, dynamic>;
+          if (m['type'] != 'me') return;
+          final info = studentInfo[ws];
+          if (info == null) return;
+          info.token = m['token'] as String? ?? info.token;
+          info.latitude = (m['latitude'] as num).toDouble();
+          info.longitude = (m['longitude'] as num).toDouble();
+          checkNearby(info);
+        } catch (_) {
+          // ignore malformed packets
+        }
+      },
+      onDone: () {
+        students.remove(ws);
+        studentInfo.remove(ws);
+      },
+      onError: (_) {
+        students.remove(ws);
+        studentInfo.remove(ws);
+      },
     );
   });
 }
@@ -188,6 +317,10 @@ Handler driverSocket(String shuttleId, Map<String, String> query) {
             'longitude': lng,
             'speed': speed,
           });
+          // The shuttle moved, so check every student against it.
+          for (final info in studentInfo.values) {
+            checkNearby(info);
+          }
         } catch (_) {
           // ignore malformed packets
         }
